@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import ExitStack
 from functools import partial
 
 import pandas as pd
@@ -36,28 +36,47 @@ def read_event_df(data_dir, startdate, enddate, stand, xbox, *, event_layout=Non
     files = filter_by_date(files, startdate, enddate)
 
     columns = {}   # name -> list of scalars
+    skipped_groups = 0
+    skipped_files = 0
 
     for filename, _ in files:
         path = data_dir / filename
 
-        # The TD26CC_3 archive contains .tdms_index files that do not match the data.
-        source = path.open("rb") if event_layout == "td26cc_3" else nullcontext(path)
-        with source as tdms_source, TdmsFile.open(tdms_source) as tdms:
+        with ExitStack() as stack:
+            try:
+                # The TD26CC_3 archive contains .tdms_index files that do not match the data.
+                source = stack.enter_context(path.open("rb")) if event_layout == "td26cc_3" else path
+                tdms = stack.enter_context(TdmsFile.open(source))
+                groups = tdms.groups()
+            except Exception as error:
+                if event_layout != "td26cc_3":
+                    raise
+                skipped_files += 1
+                tqdm.write(f"Skipping file {filename!r}: {error}")
+                continue
+
             prev = None
-            for group in tqdm(tdms.groups(), desc=f"{filename}", leave=False):
+            for group in tqdm(groups, desc=filename, leave=False):
                 if prev is None and event_layout is None:
                     prev = group
                     continue
                 try:
                     row = process_group(group, prev)
                 except Exception as error:
-                    if event_layout is not None:
-                        raise ValueError(f"Could not process group {group.name!r} in {filename!r}: {error}") from error
-                    print(f"Error processing group {group.name} in file {filename}. Skipping this group.")
+                    if event_layout == "td26cc_3":
+                        tqdm.write(f"Skipping group {group.name!r} in {filename!r}: {error}")
+                        skipped_groups += 1
+                        # A later breakdown needs a reference from the next readable group.
+                        prev = None
+                    else:
+                        print(f"Error processing group {group.name} in file {filename}. Skipping this group.")
                     continue
                 for name, value in row.items():
                     columns.setdefault(name, []).append(value)
                 prev = group
+
+    if skipped_groups or skipped_files:
+        tqdm.write(f"TD26CC_3 extraction skipped {skipped_groups} group(s) and {skipped_files} file(s).")
     # build dataframe
     if not columns:
         return pd.DataFrame()
