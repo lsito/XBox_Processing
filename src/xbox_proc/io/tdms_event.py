@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from functools import partial
 
 import pandas as pd
@@ -39,7 +40,9 @@ def read_event_df(data_dir, startdate, enddate, stand, xbox, *, event_layout=Non
     for filename, _ in files:
         path = data_dir / filename
 
-        with TdmsFile.open(path) as tdms:
+        # The TD26CC_3 archive contains .tdms_index files that do not match the data.
+        source = path.open("rb") if event_layout == "td26cc_3" else nullcontext(path)
+        with source as tdms_source, TdmsFile.open(tdms_source) as tdms:
             prev = None
             for group in tqdm(tdms.groups(), desc=f"{filename}", leave=False):
                 if prev is None and event_layout is None:
@@ -49,7 +52,7 @@ def read_event_df(data_dir, startdate, enddate, stand, xbox, *, event_layout=Non
                     row = process_group(group, prev)
                 except Exception as error:
                     if event_layout is not None:
-                        raise ValueError(f"Could not process group {group.name!r} in {filename!r}") from error
+                        raise ValueError(f"Could not process group {group.name!r} in {filename!r}: {error}") from error
                     print(f"Error processing group {group.name} in file {filename}. Skipping this group.")
                     continue
                 for name, value in row.items():
