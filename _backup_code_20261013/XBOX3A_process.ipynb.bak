@@ -1,0 +1,510 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "01245855",
+   "metadata": {},
+   "source": [
+    "## XBOX3 Power Line 1 (Stand A) - Incremental Processing\n",
+    "\n",
+    "Keeps `data/TD26CIEMAT_L1_event_data.h5` and `data/TD26CIEMAT_L1_trend_data.h5`\n",
+    "up to date, without redoing work already done.\n",
+    "\n",
+    "It looks at the last timestamp already stored in each file, works out which\n",
+    "daily TDMS files on the share are still missing, reads only those, and appends\n",
+    "only the rows that are genuinely new.\n",
+    "\n",
+    "All the logic lives in `scripts/XBOX3A_process.py` and is imported here, so this\n",
+    "notebook and the command line script can never drift apart. For an unattended\n",
+    "biweekly run (Task Scheduler / cron), call that script directly instead of this\n",
+    "notebook:\n",
+    "\n",
+    "```\n",
+    "python scripts/XBOX3A_process.py\n",
+    "```\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "a264de79",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-10-13T08:26:18.901646Z",
+     "iopub.status.busy": "2026-10-13T08:26:18.901346Z",
+     "iopub.status.idle": "2026-10-13T08:26:20.997825Z",
+     "shell.execute_reply": "2026-10-13T08:26:20.996082Z"
+    }
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "structure : Xbox3_TD26CIEMAT_L1\n",
+      "data_dir  : \\\\cernbox-drive\\winspaces\\x\\xboxes\\Xbox3_TD26CIEMAT_L1\n",
+      "data_dir reachable: True\n"
+     ]
+    }
+   ],
+   "source": [
+    "import sys\n",
+    "from pathlib import Path\n",
+    "from datetime import date\n",
+    "\n",
+    "sys.path.insert(0, str(Path(\"..\").resolve() / \"scripts\"))\n",
+    "import XBOX3A_process as proc\n",
+    "import xbox_proc\n",
+    "\n",
+    "s = xbox_proc.Structure(trend_keys=proc.TREND_KEYS, **proc.STRUCTURE)\n",
+    "\n",
+    "print(\"structure :\", s.name)\n",
+    "print(\"data_dir  :\", s.data_dir)\n",
+    "print(\"data_dir reachable:\", Path(s.data_dir).exists())\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "6f0895ef",
+   "metadata": {},
+   "source": [
+    "### 1. Current state of the two stores"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "a45a577d",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-10-13T08:26:21.002201Z",
+     "iopub.status.busy": "2026-10-13T08:26:21.001545Z",
+     "iopub.status.idle": "2026-10-13T08:26:26.537588Z",
+     "shell.execute_reply": "2026-10-13T08:26:26.535829Z"
+    }
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "event: 532035 rows, last timestamp = 2026-10-12 23:59:44.938501, 46 columns\n",
+      "trend: 19217443 rows, last timestamp = 2026-10-12 23:59:59.346263885, 20 columns\n"
+     ]
+    }
+   ],
+   "source": [
+    "event_state = proc.store_state(proc.EVENT_H5, proc.EVENT_KEY, \"timestamp\")\n",
+    "trend_state = proc.store_state(proc.TREND_H5, proc.TREND_KEY, \"Timestamp\")\n",
+    "\n",
+    "for label, state in ((\"event\", event_state), (\"trend\", trend_state)):\n",
+    "    if state is None:\n",
+    "        print(f\"{label}: store does not exist yet\")\n",
+    "    else:\n",
+    "        n, last_ts, cols = state\n",
+    "        print(f\"{label}: {n} rows, last timestamp = {last_ts}, {len(cols)} columns\")\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "58528b2b",
+   "metadata": {},
+   "source": [
+    "### 2. Plan - which daily TDMS files are still missing\n",
+    "\n",
+    "This only reads the share directory listing, it does not open any TDMS file yet.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 3,
+   "id": "7ad183a1",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-10-13T08:26:26.542068Z",
+     "iopub.status.busy": "2026-10-13T08:26:26.541535Z",
+     "iopub.status.idle": "2026-10-13T08:26:26.696260Z",
+     "shell.execute_reply": "2026-10-13T08:26:26.694083Z"
+    }
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "event: start=2026-10-12  end=2026-10-13  files_to_read=2\n",
+      "    [20261012, 20261013]\n",
+      "trend: start=2026-10-12  end=2026-10-13  files_to_read=2\n",
+      "    [20261012, 20261013]\n"
+     ]
+    }
+   ],
+   "source": [
+    "end_date = date.today()  # inclusive; use date.today() - timedelta(days=1)\n",
+    "                          # instead if today's file is still being written\n",
+    "\n",
+    "for kind, state, token in ((\"event\", event_state, \"EventDataA\"),\n",
+    "                            (\"trend\", trend_state, \"Trend\")):\n",
+    "    last_ts = None if state is None else state[1]\n",
+    "    dates, missing, start = proc.plan_dates(\n",
+    "        kind, s.data_dir, token, last_ts, start_override=None, end_date=end_date)\n",
+    "    print(f\"{kind}: start={start}  end={end_date}  files_to_read={len(dates)}\")\n",
+    "    if dates:\n",
+    "        print(\"   \", dates)\n",
+    "    if missing:\n",
+    "        print(\"    missing on share:\", missing)\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "5719f6a9",
+   "metadata": {},
+   "source": [
+    "### 3. Run the incremental update\n",
+    "\n",
+    "Appends one TDMS day at a time, so an interrupted run only has to redo the day\n",
+    "it stopped on. Requires the store files to not be open elsewhere (close any other\n",
+    "notebook/kernel that has `s.load()`-ed them, otherwise HDF5 refuses to write and\n",
+    "this raises a clear error naming the file).\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 4,
+   "id": "7132852d",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-10-13T08:26:26.700857Z",
+     "iopub.status.busy": "2026-10-13T08:26:26.700525Z",
+     "iopub.status.idle": "2026-10-13T08:29:13.343898Z",
+     "shell.execute_reply": "2026-10-13T08:29:13.342635Z"
+    }
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:26:26  ======================================================================\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:26:26  EVENT store: TD26CIEMAT_L1_event_data.h5\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:26:27    532035 rows, last timestamp = 2026-10-12 23:59:44.938501\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:26:27    planning from 2026-10-12 to 2026-10-13\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:26:27    2 file(s) to read: 20261012 .. 20261013\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:27:55    20261012: read 1547 rows in 88s -> appended 0  (last 2026-10-12 23:59:44.938501)\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:39    20261013: read 814 rows in 40s -> appended 814  (last 2026-10-13 08:05:05.839240)\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:39    event done: +814 rows in 132s\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:39    store now 532849 rows, last timestamp = 2026-10-13 08:05:05.839240\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:39  ======================================================================\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:39  TREND store: TD26CIEMAT_L1_trend_data.h5\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:42    19217443 rows, last Timestamp = 2026-10-12 23:59:59.346263885\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:43    planning from 2026-10-12 to 2026-10-13\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:43    2 file(s) to read: 20261012 .. 20261013\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:28:58    20261012: read 56843 rows in 16s -> appended 0  (last 2026-10-12 23:59:59.346263885)\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Klystron A Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Klystron A Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Klystron A Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Hybrid 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Hybrid 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Hybrid 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Compressor 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Compressor 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Compressor 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Line 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Line 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Line 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Load 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Load 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Load 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'DUT 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'DUT 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'DUT 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIA_ampcursor Blue mean _kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIA_ampcursor Blue mean _meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIA_ampcursor Blue mean _dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIB_ampcursor Blue mean _kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIB_ampcursor Blue mean _meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PKIB_ampcursor Blue mean _dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIA_ampcursor Blue mean _kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIA_ampcursor Blue mean _meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIA_ampcursor Blue mean _dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIB_ampcursor Blue mean _kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIB_ampcursor Blue mean _meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PLIB_ampcursor Blue mean _dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PSI_ampcursor grey mean _kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PSI_ampcursor grey mean _meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: '1PSI_ampcursor grey mean _dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Repetition rate_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Repetition rate_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Repetition rate_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Count_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Count_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Pulse Count_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron A Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron A Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron A Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge PC 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge PC 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge PC 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Line 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Line 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Line 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Load 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Load 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Load 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron B Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron B Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge Klystron B Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge DUT 1 Pressure_kind'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge DUT 1 Pressure_meta'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n",
+      "C:\\Users\\lsito\\AppData\\Local\\miniconda3\\envs\\xbox\\Lib\\site-packages\\tables\\attributeset.py:508: NaturalNameWarning: object name is not a valid Python identifier: 'Gauge DUT 1 Pressure_dtype'; it does not match the pattern ``^[a-zA-Z_][a-zA-Z0-9_]*$``; you will not be able to use natural naming to access this object; using ``getattr()`` will still work, though\n",
+      "  check_attribute_name(name)\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:29:10    20261013: read 29166 rows in 7s -> appended 29166  (last 2026-10-13 08:06:05.345182419)\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:29:10    trend done: +29166 rows in 27s\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "10:29:13    store now 19246609 rows, last Timestamp = 2026-10-13 08:06:05.345182419\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "new rows appended -> event: 814, trend: 29166\n"
+     ]
+    }
+   ],
+   "source": [
+    "import argparse\n",
+    "\n",
+    "run_args = argparse.Namespace(start=None, dry_run=False)\n",
+    "\n",
+    "n_event = proc.run_kind(\"event\", s, run_args, end_date)\n",
+    "n_trend = proc.run_kind(\"trend\", s, run_args, end_date)\n",
+    "\n",
+    "print(\"new rows appended -> event: {}, trend: {}\".format(n_event, n_trend))\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "8fa2769e",
+   "metadata": {},
+   "source": [
+    "### 4. Updated state of the two stores"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 5,
+   "id": "77454b23",
+   "metadata": {
+    "execution": {
+     "iopub.execute_input": "2026-10-13T08:29:13.347593Z",
+     "iopub.status.busy": "2026-10-13T08:29:13.347243Z",
+     "iopub.status.idle": "2026-10-13T08:29:16.656564Z",
+     "shell.execute_reply": "2026-10-13T08:29:16.651631Z"
+    }
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "event: 532849 rows, last timestamp = 2026-10-13 08:05:05.839240\n",
+      "trend: 19246609 rows, last timestamp = 2026-10-13 08:06:05.345182419\n"
+     ]
+    }
+   ],
+   "source": [
+    "event_state = proc.store_state(proc.EVENT_H5, proc.EVENT_KEY, \"timestamp\")\n",
+    "trend_state = proc.store_state(proc.TREND_H5, proc.TREND_KEY, \"Timestamp\")\n",
+    "\n",
+    "for label, state in ((\"event\", event_state), (\"trend\", trend_state)):\n",
+    "    n, last_ts, cols = state\n",
+    "    print(f\"{label}: {n} rows, last timestamp = {last_ts}\")\n"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "file_extension": ".py",
+   "mimetype": "text/x-python",
+   "name": "python",
+   "nbconvert_exporter": "python",
+   "pygments_lexer": "ipython3",
+   "version": "3.14.2"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}

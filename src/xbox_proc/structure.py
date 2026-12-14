@@ -69,7 +69,7 @@ class Structure:
         )
 
         if out_h5 is not None:
-            save_hdf(df, out_h5, key, mode)
+            save_hdf(df, out_h5, key, mode, tcol="Timestamp")
 
         self.df = df
         return df
@@ -84,7 +84,7 @@ class Structure:
         )
 
         if out_h5 is not None:
-            save_hdf(df, out_h5, key, mode)
+            save_hdf(df, out_h5, key, mode, tcol="timestamp")
 
         self.df = df
         return df

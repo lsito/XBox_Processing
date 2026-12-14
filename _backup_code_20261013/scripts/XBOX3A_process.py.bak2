@@ -1,0 +1,288 @@
+#!/usr/bin/env python
+"""XBOX3 Power Line 1 / Stand A - incremental TDMS -> HDF5 processing.
+
+Mirrors the "2. Data Extraction from TDMS file to h5" section of
+notebooks/xbox_proc_testing.ipynb:
+
+    s  = xbox_proc.Structure(...)
+    dr = xbox_proc.DateRange(start, end)
+    s.extract_events(dr, out_h5=..., key="event_data", mode="a")
+    s.extract_trends(dr, out_h5=..., key="trend_data", mode="a")
+
+The only difference from running those notebook cells by hand is that
+`start` is worked out automatically from the last timestamp already stored
+in each h5 file, and `end` defaults to today. The event and trend stores can
+be at different dates (one can lag the other) and are advanced
+independently.
+
+The append itself (mode="a") is handled by xbox_proc.storage.hdf.save_hdf,
+which only reads/writes the new rows (via HDFStore.select_column / .append)
+instead of reloading the whole store - safe to run against a many-GB,
+multi-million-row store.
+
+Usage
+-----
+    python scripts/XBOX3A_process.py                  # bring both up to today
+    python scripts/XBOX3A_process.py --dry-run         # preview, write nothing
+    python scripts/XBOX3A_process.py --only trend
+    python scripts/XBOX3A_process.py --skip-today      # stop at yesterday
+    python scripts/XBOX3A_process.py --start 20260929 --end 20261013
+
+Both --start and --end are YYYYMMDD and --end is INCLUSIVE here (unlike
+xbox_proc.DateRange, whose own `end` is exclusive).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+# ----------------------------------------------------------------------------
+# Configuration -- Line 1 / Stand A (EventDataA). Edit this block when the
+# DUT on this line changes, or copy the file to make the Stand B twin.
+# ----------------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parent.parent
+
+STRUCTURE = dict(
+    name="Xbox3_TD26CIEMAT_L1",
+    data_dir="//cernbox-drive/winspaces/x/xboxes/Xbox3_TD26CIEMAT_L1",
+    xbox=3,
+    stand=1,          # stand 1 -> EventDataA, "A" suffixed columns
+    P_ref=42.3,       # [MW]
+    G_ref=100,        # [MV/m]
+    t_fill=57.25e-9,  # [s]
+    BDR_ref=1.7e-6,
+    PL_ref=180,       # [ns]
+)
+
+EVENT_H5 = REPO / "data" / "TD26CIEMAT_L1_event_data.h5"
+TREND_H5 = REPO / "data" / "TD26CIEMAT_L1_trend_data.h5"
+EVENT_KEY = "event_data"
+TREND_KEY = "trend_data"
+EVENT_TCOL = "timestamp"
+TREND_TCOL = "Timestamp"
+
+TREND_KEYS = [
+    "Timestamp",
+    "Pulse Count",
+    "Klystron A Pressure",
+    "Hybrid 1 Pressure",
+    "Pulse Compressor 1 Pressure",
+    "Line 1 Pressure",
+    "DUT 1 Pressure",
+    "Load 1 Pressure",
+    "1PKIA_ampcursor Blue mean ",
+    "1PKIB_ampcursor Blue mean ",
+    "1PLIA_ampcursor Blue mean ",
+    "1PLIB_ampcursor Blue mean ",
+    "1PSI_ampcursor grey mean ",
+    "Gauge Klystron A Pressure",
+    "Gauge PC 1 Pressure",
+    "Gauge Line 1 Pressure",
+    "Gauge Load 1 Pressure",
+    "Gauge Klystron B Pressure",
+    "Gauge DUT 1 Pressure",
+    "Repetition rate",
+]
+
+# ----------------------------------------------------------------------------
+
+
+def log(msg: str = "") -> None:
+    print("%s  %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def as_date(yyyymmdd: int):
+    return datetime.strptime(str(yyyymmdd), "%Y%m%d").date()
+
+
+def as_int(d) -> int:
+    return int(d.strftime("%Y%m%d"))
+
+
+# ----------------------------------------------------------------------------
+# HDF5 store helpers - just enough to decide where to resume from and to
+# fail fast if the file is locked. The actual read + append is delegated to
+# Structure.extract_events / extract_trends + storage.hdf.save_hdf.
+# ----------------------------------------------------------------------------
+
+def store_info(path: Path, key: str, tcol: str):
+    """Return (nrows, last_timestamp) for an existing store/key, else None."""
+    import pandas as pd
+
+    if not path.exists():
+        return None
+
+    with pd.HDFStore(path, mode="r") as st:
+        key_norm = "/" + key.strip("/")
+        if key_norm not in st.keys():
+            return None
+        storer = st.get_storer(key)
+        if not storer.is_table:
+            raise SystemExit(
+                "%s key '%s' is stored in the fixed format and cannot be "
+                "appended to. Rewrite it with format='table'." % (path.name, key)
+            )
+        if storer.nrows == 0:
+            return (0, None)
+        last = pd.Timestamp(st.select_column(key, tcol).max())
+        return (storer.nrows, last)
+
+
+def check_writable(path: Path) -> None:
+    """Fail fast if the store is locked by another process.
+
+    Without this, a Jupyter kernel that still has the .h5 open only
+    surfaces as an error after the (slow) TDMS read has already finished.
+    """
+    import pandas as pd
+
+    if not path.exists():
+        return
+    try:
+        with pd.HDFStore(path, mode="a"):
+            pass
+    except Exception as exc:  # noqa: BLE001 - want the message, whatever it is
+        first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else exc
+        raise SystemExit(
+            "Cannot open %s for writing:\n    %s\n\n"
+            "The file is almost certainly still open in another process - most\n"
+            "often a Jupyter kernel that ran s.load() on it. Restart/stop that\n"
+            "kernel (or close the notebook) and run this script again."
+            % (path, first_line)
+        )
+
+
+def resolve_start(path: Path, key: str, tcol: str, override) -> int:
+    """First TDMS date to read: --start if given, else the date of the last
+    stored timestamp (that day is re-read on purpose: it may have been only
+    partially written last time; save_hdf's timestamp filter drops whatever
+    is already stored)."""
+    if override is not None:
+        return override
+
+    info = store_info(path, key, tcol)
+    if info is None or info[1] is None:
+        raise SystemExit(
+            "%s has no data yet - pass --start YYYYMMDD to say where to "
+            "begin." % path.name
+        )
+    return as_int(info[1].date())
+
+
+# ----------------------------------------------------------------------------
+# One store, start to finish
+# ----------------------------------------------------------------------------
+
+def update_store(kind: str, s, args, end_date) -> int:
+    """Bring one store (event or trend) up to `end_date`. Returns rows added."""
+    import xbox_proc
+
+    if kind == "event":
+        path, key, tcol = EVENT_H5, EVENT_KEY, EVENT_TCOL
+        extract = s.extract_events
+    else:
+        path, key, tcol = TREND_H5, TREND_KEY, TREND_TCOL
+        extract = s.extract_trends
+
+    log("=" * 70)
+    log("%s store: %s" % (kind.upper(), path.name))
+
+    before = store_info(path, key, tcol)
+    n_before = 0 if before is None else before[0]
+    last_before = None if before is None else before[1]
+    log("  currently %d rows, last %s = %s" % (n_before, tcol, last_before))
+
+    start = resolve_start(path, key, tcol, args.start)
+    end_exclusive = as_int(end_date + timedelta(days=1))  # DateRange end is exclusive
+
+    if start >= end_exclusive:
+        log("  nothing to do - already up to date")
+        return 0
+
+    log("  reading %s from %s to %s (inclusive)" % (kind, as_date(start), end_date))
+
+    if not args.dry_run:
+        check_writable(path)
+
+    dr = xbox_proc.DateRange(start, end_exclusive)
+    df = extract(dr, out_h5=None if args.dry_run else path, key=key, mode="a")
+
+    if df is None or df.empty:
+        log("  no rows read from TDMS for this range")
+        return 0
+
+    log("  read %d rows, %s range %s -> %s" % (len(df), tcol, df[tcol].min(), df[tcol].max()))
+
+    if args.dry_run:
+        log("  [dry run] nothing written")
+        return len(df)
+
+    after = store_info(path, key, tcol)
+    added = after[0] - n_before
+    log("  store now %d rows (+%d), last %s = %s" % (after[0], added, tcol, after[1]))
+    return added
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--only", choices=["event", "trend", "both"], default="both",
+                    help="which store to update (default: both)")
+    ap.add_argument("--start", type=int, default=None, metavar="YYYYMMDD",
+                    help="force the first TDMS date instead of continuing "
+                         "from the store")
+    ap.add_argument("--end", type=int, default=None, metavar="YYYYMMDD",
+                    help="last TDMS date, inclusive (default: today)")
+    ap.add_argument("--skip-today", action="store_true",
+                    help="stop at yesterday; today's file is still being "
+                         "written to")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="read from TDMS and report what would be appended, "
+                         "but write nothing")
+    ap.add_argument("--progress", action="store_true",
+                    help="keep the per-group tqdm bars (very verbose in logs)")
+    args = ap.parse_args(argv)
+
+    if not args.progress:
+        os.environ["TQDM_DISABLE"] = "1"
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    import xbox_proc
+
+    end_date = (as_date(args.end) if args.end is not None
+               else date.today() - timedelta(days=1 if args.skip_today else 0))
+
+    s = xbox_proc.Structure(trend_keys=TREND_KEYS, **STRUCTURE)
+
+    log("#" * 70)
+    log("XBOX3A (%s) incremental processing" % s.name)
+    log("  data_dir : %s" % s.data_dir)
+    log("  today    : %s      end date: %s (inclusive)%s"
+        % (date.today(), end_date, "  [DRY RUN]" if args.dry_run else ""))
+
+    if not Path(s.data_dir).exists():
+        raise SystemExit("data_dir is not reachable: %s\nIs the cernbox "
+                         "share mounted?" % s.data_dir)
+
+    total = 0
+    if args.only in ("event", "both"):
+        total += update_store("event", s, args, end_date)
+    if args.only in ("trend", "both"):
+        total += update_store("trend", s, args, end_date)
+
+    log("=" * 70)
+    log("all done: %d rows %s" % (total, "read (dry run)" if args.dry_run else "appended"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
