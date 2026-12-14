@@ -1,4 +1,10 @@
 import numpy as np
+
+try:
+    from numpy import trapezoid
+except ImportError:
+    from numpy import trapz as trapezoid
+
 from .scaling import get_scaled_channel_data
 
 
@@ -13,7 +19,7 @@ def get_PKI_info(channel):
     except:
         return [np.nan, np.nan, np.nan, np.nan, np.nan]
 
-    total = np.trapz(data, dx=dx)
+    total = trapezoid(data, dx=dx)
     peak = np.max(data) if data.size else 0
 
     start = np.argmax(data > peak * 0.5) * dx if data.size else 0
@@ -34,7 +40,7 @@ def get_PLR_info(channel):
         data = np.array([0.0, 0.0])
 
     dx = channel.properties["wf_increment"]
-    return [np.trapz(data, dx=dx)]
+    return [trapezoid(data, dx=dx)]
 
 
 def get_signal_start(data, PKI_start, mid_pulse, threshold):
@@ -79,7 +85,7 @@ def get_signal_I_info(channel, prev, log_type, PKI_start, compression, mid_pulse
     except:
         return [np.nan, np.nan, np.nan, np.nan, np.nan, np.nan]
     
-    total = np.trapz(data, dx=dx)
+    total = trapezoid(data, dx=dx)
 
     PKI_idx = int(PKI_start / dx)
     mid_idx = int(mid_pulse / dx)
@@ -120,13 +126,13 @@ def get_signal_R_info(channel, prev, log_type, PKI_start, mid_pulse, threshold_B
     except:
         return [np.nan, np.nan, np.nan]
     
-    total = np.trapz(data, dx=dx)
+    total = trapezoid(data, dx=dx)
 
     PKI_idx = int(PKI_start / dx)
     pre = data[:max(PKI_idx - 20, 0)]
     offset = np.mean(pre) if pre.size else np.nan
 
-    total_offset = np.trapz(data - offset, dx=dx) if np.isfinite(offset) else np.nan
+    total_offset = trapezoid(data - offset, dx=dx) if np.isfinite(offset) else np.nan
 
     if log_type == 2:
         BD = get_BD_pos(get_scaled_channel_data(prev), data, threshold_BD)
@@ -148,8 +154,8 @@ def get_DC_data(group):
     dxd = group["DC_DOWN"].properties["wf_increment"]
 
     return [
-        -np.trapz(up, dx=dxu),
+        -trapezoid(up, dx=dxu),
         -np.min(up),
-        -np.trapz(down, dx=dxd),
+        -trapezoid(down, dx=dxd),
         -np.min(down),
     ]

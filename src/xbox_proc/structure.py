@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .io.tdms_trend import read_trend_df
 from .io.tdms_event import read_event_df
 from .storage.hdf import save_hdf, load_hdf
+from .post_processing.xbox2 import post_process_td26cc_3
 
 from xbox_proc.post_processing.post_processing import (
     unit_scaling,
@@ -40,12 +41,13 @@ class Structure:
 
     def __init__(self, name, data_dir, xbox, stand, 
                  P_ref, G_ref, t_fill, BDR_ref, PL_ref,
-                 trend_keys=[], bdr_cfg=None):
+                 trend_keys=[], bdr_cfg=None, *, event_layout=None):
         
         self.name = name
         self.data_dir = Path(data_dir)
         self.xbox = xbox
         self.stand = stand
+        self.event_layout = event_layout
         self.P_ref = P_ref
         self.G_ref = G_ref
         self.t_fill = t_fill
@@ -80,7 +82,8 @@ class Structure:
             date_range.start,
             date_range.end,
             self.stand,
-            self.xbox
+            self.xbox,
+            event_layout=self.event_layout,
         )
 
         if out_h5 is not None:
@@ -91,9 +94,17 @@ class Structure:
 
     # ---------------- Storage ----------------
 
-    def load(self, path, key=None):
-        self.df = load_hdf(path, key)
-        return self.df
+    def load(self, path, key=None, *, chunks=None):
+        """Load an HDF5 DataFrame into `self.df` or stream table rows.
+
+        Set `chunks` to the maximum number of rows per batch and consume the
+        returned iterator directly. `self.df` holds the last complete frame.
+        Close the iterator if you stop reading early.
+        """
+        data = load_hdf(path, key, chunks=chunks)
+        if chunks is None:
+            self.df = data
+        return data
 
     # ---------------- Utilities ----------------
 
@@ -107,6 +118,10 @@ class Structure:
     def post_process(self):
 
         df = self.require_df()
+
+        if self.event_layout == "td26cc_3":
+            self.df = post_process_td26cc_3(df, pulse_window=self.bdr_cfg.amount_BDR_sum, t_fill=self.t_fill)
+            return self.df
 
         # Changing the df in place
         df = unit_scaling(df, self.stand)

@@ -1,4 +1,6 @@
+from numbers import Integral
 from pathlib import Path
+
 import pandas as pd
 
 
@@ -107,7 +109,35 @@ def save_hdf(df, path, key, mode="a", subset=None, tcol=None):
         )
 
 
-def load_hdf(path, key=None):
-    if key is None:
-        return pd.read_hdf(path)
-    return pd.read_hdf(path, key)
+def load_hdf(path, key=None, *, chunks=None):
+    """Read an HDF5 object or yield table rows in batches of up to `chunks`."""
+    if chunks is None:
+        return pd.read_hdf(path, key=key)
+    if isinstance(chunks, bool) or not isinstance(chunks, Integral) or chunks <= 0:
+        raise ValueError("chunks must be a positive integer or None")
+    return _iter_hdf_chunks(path, key, int(chunks))
+
+
+def _iter_hdf_chunks(path, key, chunks):
+    with pd.HDFStore(path, mode="r") as store:
+        if key is None:
+            keys = store.keys()
+            if not keys:
+                raise ValueError("No datasets found in HDF5 file")
+            key = keys[0]
+            # Pandas stores categorical metadata below the dataset's meta group.
+            metadata = f"{key}/meta"
+            if any(
+                other != metadata and not other.startswith(f"{metadata}/")
+                for other in keys[1:]
+            ):
+                raise ValueError("key must be provided when HDF5 file contains multiple datasets")
+
+        storer = store.get_storer(key)
+        if not storer.is_table:
+            raise TypeError("Chunked HDF5 reads require table format")
+
+        # Row ranges avoid building coordinates for the whole table before reading.
+        nrows = storer.nrows
+        for start in range(0, nrows, chunks):
+            yield store.select(key, start=start, stop=min(start + chunks, nrows))

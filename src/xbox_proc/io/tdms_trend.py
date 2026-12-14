@@ -34,10 +34,11 @@ def read_trend_df(data_dir, startdate, enddate, keys):
                 if n == 0:
                     continue
 
-                # Start with Timestamp
-                group_data = {
-                    "Timestamp": ts
-                }
+                if pd.api.types.is_datetime64_any_dtype(ts):
+                    timestamps = ts.astype("datetime64[ns]")
+                else:
+                    timestamps = pd.to_datetime(ts, unit="s", origin=datetime(1904, 1, 1))
+                group_data = {"Timestamp": timestamps}
 
                 # Channels available in this group
                 available_channels = {
@@ -46,6 +47,8 @@ def read_trend_df(data_dir, startdate, enddate, keys):
 
                 # Add every requested key
                 for key in keys:
+                    if key == "Timestamp":
+                        continue
 
                     if key not in available_channels:
                         # Channel missing in this group:
@@ -67,15 +70,9 @@ def read_trend_df(data_dir, startdate, enddate, keys):
                 dfs.append(pd.DataFrame(group_data))
 
     if not dfs:
-        return pd.DataFrame(columns=["Timestamp", *keys])
+        return pd.DataFrame(columns=["Timestamp", *(key for key in keys if key != "Timestamp")])
 
     df = pd.concat(dfs, ignore_index=True)
-
-    df["Timestamp"] = pd.to_datetime(
-        df["Timestamp"],
-        unit="s",
-        origin=datetime(1904, 1, 1)
-    )
 
     return (
         df
